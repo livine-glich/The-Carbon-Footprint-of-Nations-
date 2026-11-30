@@ -1,0 +1,525 @@
+---
+title: "The Carbon Footprint of Nations"
+subtitle: "Historical growth, fossil-fuel dependence and unequal carbon footprints"
+params:
+  top_n: 13
+  growth_start: 1850
+  model_start: 2000
+  animation_step: 2
+  animation_fps: 6
+  max_year: 2025
+  data_path: "data/owid-co2-data.csv"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    theme: flatly
+    code_folding: hide
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE,
+                      fig.align='center', fig.width=12, fig.height=6, dpi=150)
+library(tidyverse)
+library(scales)
+library(patchwork)
+library(knitr)
+top_n <- as.integer(params$top_n)
+end_cap <- min(2025L, as.integer(params$max_year))
+stopifnot(length(top_n)==1, top_n>=1, end_cap>1950)
+ink <- '#173B40'; paper <- '#FAF7F0'; forest <- '#39745C'
+ember <- '#AD4935'; gold <- '#C99B52'; blue <- '#3684CC'
+fuel_cols <- c(Coal='#303038', Oil='#C96B38', Gas=blue, Other='#A79C8B')
+fmt <- function(x, digits=2) ifelse(is.finite(x), number(x, accuracy=10^(-digits), big.mark=','), 'n.d.')
+pct <- function(x) ifelse(is.finite(x), percent(x, accuracy=.1), 'n.d.')
+theme_set(theme_minimal(base_size=12, base_family='sans') + theme(
+  plot.background=element_rect(fill=paper, colour=NA),
+  panel.background=element_rect(fill=paper, colour=NA),
+  text=element_text(colour=ink), plot.title=element_text(face='bold',size=14),
+  plot.title.position='plot', plot.caption.position='plot',
+  plot.caption=element_text(size=9,hjust=0),
+  panel.grid.minor=element_blank(),
+  panel.grid.major=element_line(colour='#DEDAD1',linewidth=.3),
+  legend.position='bottom', strip.text=element_text(face='bold'),
+  plot.margin=margin(10,12,10,12)))
+valid_number <- function(x) is.finite(x) & x>=0
+```
+
+# Introduction and Research Questions
+
+How have territorial fossil-industrial CO2 emissions evolved? Which countries and fuels account for their growth, and how unequal are emissions relative to population? We combine historical trends, country comparisons, growth contributions, inequality measures and a descriptive statistical model. Fuel indicators measure CO2 emissions from energy sources, not energy consumption.
+
+# Data Import and Preparation
+
+The [Our World in Data CO2 dataset](https://github.com/owid/co2-data) provides annual observations for countries and geographic aggregates. The variables used are `country`, `iso_code`, `year`, `population`, `co2` (Mt), `co2_per_capita` (tonnes/person), `cumulative_co2` (Mt), and `coal_co2`, `oil_co2`, `gas_co2` (Mt). Missing observations are excluded only from the relevant calculation, never treated as zero. All available history through 2025 is retained, including observations before 1850.
+
+```{r import-and-tidy}
+path <- params$data_path
+if (!file.exists(path) && file.exists('owid-co2-data.csv')) path <- 'owid-co2-data.csv'
+if (!file.exists(path)) {
+  dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
+  download.file('https://raw.githubusercontent.com/owid/co2-data/master/owid-co2-data.csv',
+                path,mode='wb')
+}
+vars <- c('country','iso_code','year','population','co2','co2_per_capita',
+          'cumulative_co2','coal_co2','oil_co2','gas_co2')
+raw <- read_csv(path,show_col_types=FALSE)
+stopifnot(all(vars %in% names(raw)))
+d <- raw |> select(all_of(vars)) |> filter(!is.na(year),year<=end_cap)
+world <- d |> filter(country=='World') |> arrange(year)
+countries <- d |> filter(str_detect(iso_code,'^[A-Z]{3}$'))
+stopifnot(!anyDuplicated(world$year), !anyDuplicated(countries[c('iso_code','year')]))
+last_year <- max(world$year[is.finite(world$co2) & world$co2>0 &
+                   world$year %in% countries$year[valid_number(countries$co2)]])
+stopifnot(is.finite(last_year),last_year>1950)
+w <- world |> filter(year==last_year)
+current <- countries |> filter(year==last_year,valid_number(co2))
+stopifnot(nrow(current)>=top_n)
+top_emitters <- current |> arrange(desc(co2),country) |> slice_head(n=top_n)
+early <- countries |> filter(year<1850,valid_number(co2)) |> distinct(country) |> pull(country)
+selected <- unique(c(top_emitters$country,'Italy','Cameroon',early))
+growth_start <- as.integer(params$growth_start)
+stopifnot(growth_start<last_year,growth_start %in% world$year)
+source_long <- function(x) x |> pivot_longer(c(coal_co2,oil_co2,gas_co2),
+  names_to='Fuel',values_to='Emissions') |> mutate(Fuel=recode(Fuel,
+    coal_co2='Coal',oil_co2='Oil',gas_co2='Gas'))
+# Avoid connecting observations over missing years.
+segment <- function(x, ...) x |> group_by(...) |> arrange(year,.by_group=TRUE) |>
+  mutate(run=cumsum(c(TRUE,diff(year)!=1))) |> ungroup()
+```
+
+The snapshot contains `r fmt(nrow(d),0)` retained observations; the latest common year with annual emissions is `r last_year`. World totals use the published World series; country calculations exclude OWID regional aggregates using three-letter ISO-style codes. Some historical entities or territories may be omitted.
+
+# The Great Acceleration
+
+## Global emissions and emissions per person
+
+**Research question:** How have global emissions expanded, and what has happened to emissions per person?
+
+```{r world-trends, fig.width=15, fig.height=6}
+periods <- tibble(start=c(1850,1900,1950),end=c(1899,1949,last_year))
+period_totals <- periods |> mutate(total=map2_dbl(start,end,~{
+  z <- world |> filter(between(year,.x,.y))
+  if(nrow(z)==.y-.x+1 && all(valid_number(z$co2))) sum(z$co2) else NA_real_
+}),factor=total/first(total),mid=(start+end)/2)
+fuels <- world |> filter(year<=last_year,if_all(c(coal_co2,oil_co2,gas_co2),valid_number)) |>
+  arrange(year) |> mutate(run=cumsum(c(TRUE,diff(year)!=1))) |> source_long() |>
+  mutate(Fuel=factor(Fuel,levels=c('Coal','Oil','Gas')))
+wt <- world |> filter(year<=last_year,valid_number(co2)) |> arrange(year) |>
+  mutate(run=cumsum(c(TRUE,diff(year)!=1)))
+ann <- period_totals |> filter(is.finite(total),is.finite(factor)) |>
+  mutate(label=if_else(start==1850,paste0(fmt(total/1000,1),' Gt\nreference'),
+                       paste0(fmt(factor),'× period total')))
+p_world <- ggplot(fuels,aes(year,Emissions/1000,fill=Fuel,group=interaction(Fuel,run))) +
+  geom_area(stat='identity',position=position_stack(reverse=TRUE),alpha=.94) +
+  geom_line(data=wt,aes(year,co2/1000,group=run),inherit.aes=FALSE,colour=ink,linewidth=.7) +
+  geom_vline(xintercept=c(1900,1950),linetype='dashed',colour=ink,linewidth=.4) +
+  geom_label(data=ann,aes(mid,max(wt$co2)/1000*.8,label=label),inherit.aes=FALSE,
+             fill='white',size=3,colour=ink) +
+  scale_fill_manual(values=fuel_cols) +
+  labs(title='Global annual CO2 emissions',subtitle='Stacked fuels; dark line = total CO2',
+       x=NULL,y='Gt CO2/year',fill=NULL,caption='Labels compare period sums (unequal durations), not annual growth rates.')
+wp <- world |> filter(year<=last_year,valid_number(co2),is.finite(population),population>0) |>
+  arrange(year) |> mutate(q=co2*1e6/population,run=cumsum(c(TRUE,diff(year)!=1)))
+p_pc <- ggplot(wp,aes(year,q,group=run)) + geom_area(stat='identity',fill=blue,alpha=.28) +
+  geom_line(colour=blue,linewidth=.9) + labs(title='Global CO2 per person',
+    subtitle='World emissions divided by world population',x=NULL,y='Tonnes/person')
+p_world + p_pc + plot_layout(widths=c(1.45,1))
+```
+
+The dark line is the published annual global total, including sources beyond the three displayed fuels; it begins at the earliest available world observation, not necessarily 1850. Global per-capita emissions are population-weighted, not the unweighted average of country values.
+
+## Which fuel grew fastest?
+
+The **Growth Factor** measures how many times annual emissions have increased: $GF=E_1/E_0$. The **Compound Annual Growth Rate (CAGR)** is the constant annual rate that would produce the same overall change over the observed interval:
+
+$$CAGR=\left(\frac{E_1}{E_0}\right)^{1/(t_1-t_0)}-1.$$
+
+For example, a CAGR of 7.8% means that constant annual growth of approximately 7.8% would reproduce the same endpoints; it does not mean that emissions grew by 7.8% every year. Both relative indicators require a strictly positive initial value. The comparison uses the first and last complete global fuel observations on or after the configured start year (1850 by default). Absolute growth is the difference between the two annual emissions values.
+
+```{r world-growth}
+w_start <- world |> filter(year==growth_start)
+stopifnot(nrow(w_start)==1, valid_number(w_start$co2))
+source_values <- function(x) x |> transmute(year, Coal=coal_co2, Oil=oil_co2,
+  Gas=gas_co2, Other=co2-coal_co2-oil_co2-gas_co2)
+world_fuel <- world |> filter(between(year,growth_start,last_year),
+  if_all(c(co2,coal_co2,oil_co2,gas_co2),valid_number)) |> arrange(year)
+stopifnot(nrow(world_fuel)>=2)
+fuel_start <- min(world_fuel$year)
+fuel_end <- max(world_fuel$year)
+source_ends <- source_values(world_fuel |> filter(year %in% c(fuel_start,fuel_end))) |>
+  pivot_longer(-year,names_to='Source',values_to='value') |>
+  pivot_wider(names_from=year,values_from=value,names_prefix='y') |>
+  mutate(initial=.data[[paste0('y',fuel_start)]],final=.data[[paste0('y',fuel_end)]],
+         change=final-initial,
+         factor=if_else(Source!='Other' & valid_number(initial) & initial>0 & valid_number(final),
+                        final/initial,NA_real_),
+         CAGR=factor^(1/(fuel_end-fuel_start))-1)
+relative <- source_ends |> filter(is.finite(factor)) |> slice_max(factor,n=1,with_ties=FALSE)
+absolute <- source_ends |> filter(Source!='Other',is.finite(change)) |> slice_max(change,n=1,with_ties=FALSE)
+```
+
+```{r fuel-growth-reading, echo=FALSE, results='asis'}
+fuel_summary <- source_ends |>
+  filter(Source %in% c('Coal','Oil','Gas')) |>
+  arrange(match(Source,c('Coal','Oil','Gas')))
+bold <- function(x) paste0('**',x,'**')
+fuel_table <- fuel_summary |> transmute(
+  `Fossil fuel`=Source,
+  `Initial (Mt/year)`=fmt(initial,3),
+  `Final (Mt/year)`=fmt(final,3),
+  `Growth factor`=if_else(is.finite(factor),bold(paste0(fmt(factor),'×')),'Undefined'),
+  CAGR=if_else(is.finite(CAGR),bold(pct(CAGR)),'Undefined'),
+  `Absolute change (Gt/year)`=bold(fmt(change/1000)))
+# Pipe Markdown permits bold formatting inside table cells.
+print(kable(fuel_table,format='pipe',escape=FALSE,
+  caption=paste0('Global fossil-fuel growth, ',fuel_start,'–',fuel_end)))
+findings <- bind_rows(
+  relative |> transmute(Indicator='Largest relative growth',Fuel=Source,
+    Result=bold(paste0(fmt(factor),'×'))),
+  source_ends |> filter(Source!='Other',is.finite(CAGR)) |>
+    slice_max(CAGR,n=1,with_ties=FALSE) |> transmute(
+      Indicator='Highest CAGR',Fuel=Source,Result=bold(pct(CAGR))),
+  absolute |> transmute(Indicator='Largest absolute change',Fuel=Source,
+    Result=bold(paste0(fmt(change/1000),' Gt/year'))))
+cat('\n\n')
+print(kable(findings,format='pipe',escape=FALSE,caption='Main findings'))
+cat('\n\n')
+if(nrow(relative) && nrow(absolute)) {
+  cat(sprintf('**%s** leads relative growth, whereas **%s** leads absolute growth. A very small initial value can produce a large multiplier.\n\n',relative$Source,absolute$Source))
+}
+```
+
+# National Emission Trends
+
+**Research question:** How have national total emissions, fossil-fuel emissions and emissions per person changed over time?
+
+The animation follows the annual ranking of the `r top_n` largest observed emitters in each frame, retaining Italy and Cameroon whenever they have valid total-emissions observations. Unlike a fixed modern ranking, countries can enter and leave the leading group as their emissions change. All available national observations, including those before 1850, remain eligible. The animation uses observed years only and ends in `r last_year`.
+
+The left panel shows annual total CO2 emissions, with coal, oil, gas and the remaining component distinguished by colour. When the three fuel values are incomplete or inconsistent with the total beyond rounding, a grey bar shows the reported total without inventing a fuel breakdown. The right panel shows annual emissions per person for the same countries. Both panels use **linear scales**, adjusted to each frame; compare the numerical labels rather than bar lengths across frames. Missing per-capita observations are marked as unavailable. Reported zeros are retained.
+
+```{r animation-data}
+step_years <- as.integer(params$animation_step)
+frame_rate <- as.numeric(params$animation_fps)
+stopifnot(length(step_years)==1, is.finite(step_years), step_years>=1,
+          length(frame_rate)==1, is.finite(frame_rate), frame_rate>0)
+
+animation_data <- countries |>
+  filter(year<=last_year, valid_number(co2)) |>
+  mutate(per_person=case_when(
+    valid_number(co2_per_capita) ~ co2_per_capita,
+    is.finite(population) & population>0 ~ co2*1e6/population,
+    TRUE ~ NA_real_
+  ))
+
+available_years <- sort(unique(animation_data$year))
+first_year <- min(available_years)
+# Keep historical landmarks and the final year, even when they fall
+# between the regular frame intervals.
+frame_years <- sort(intersect(available_years, unique(c(
+  seq(first_year,last_year,by=step_years),
+  first_year,1850,1900,1950,1970,1990,2010,last_year
+))))
+stopifnot(length(frame_years)>1)
+
+animation_cols <- c(Coal=fuel_cols[['Coal']],Oil=fuel_cols[['Oil']],
+                    Gas=fuel_cols[['Gas']],Other=fuel_cols[['Other']],
+                    `Breakdown unavailable`='#B9C1C0')
+
+# Compact labels in Mt/year or tonnes/person/year.
+value_label <- function(x) {
+  ifelse(is.finite(x), scales::number(x,accuracy=.001,big.mark=',',
+                                    trim=TRUE), 'n.d.')
+}
+```
+
+```{r animation-frame-function}
+make_frame <- function(yr) {
+  annual <- animation_data |> filter(year==yr) |>
+    arrange(desc(co2),country)
+  leaders <- annual |> slice_head(n=top_n)
+  focus <- annual |> filter(country %in% c('Italy','Cameroon'),
+                            !iso_code %in% leaders$iso_code)
+  shown <- bind_rows(leaders,focus) |>
+    mutate(slot=row_number(),
+           complete_mix=if_all(c(coal_co2,oil_co2,gas_co2),valid_number),
+           fuel_sum=coal_co2+oil_co2+gas_co2,
+           # Allow a small rounding difference (0.01 Mt); otherwise
+           # display the reported total without an unreliable breakdown.
+           usable_mix=complete_mix & is.finite(fuel_sum) & fuel_sum<=co2+.01,
+           usable_mix=coalesce(usable_mix,FALSE),
+           # Reconcile a tiny rounding excess proportionally.
+           adjustment=if_else(usable_mix & fuel_sum>co2 & fuel_sum>0,
+                              co2/fuel_sum,1),
+           Coal=if_else(usable_mix,coal_co2*adjustment,0),
+           Oil=if_else(usable_mix,oil_co2*adjustment,0),
+           Gas=if_else(usable_mix,gas_co2*adjustment,0),
+           Other=if_else(usable_mix,pmax(co2-Coal-Oil-Gas,0),0),
+           `Breakdown unavailable`=if_else(usable_mix,0,co2))
+
+  long <- shown |> select(slot,all_of(names(animation_cols))) |>
+    pivot_longer(-slot,names_to='Fuel',values_to='Value') |>
+    mutate(Fuel=factor(Fuel,levels=names(animation_cols)))
+
+  total_max <- max(c(shown$co2,.001))
+  pc_max <- max(c(shown$per_person[is.finite(shown$per_person)],.001))
+  nslots <- top_n+2L
+  frame_theme <- theme(panel.grid.major.y=element_blank(),
+    panel.grid.minor=element_blank(),
+    axis.text.y=element_text(size=10,colour=ink),
+    plot.title=element_text(size=13,face='bold'),
+    legend.position='bottom')
+
+  left <- ggplot(long,aes(x=Value,y=slot,fill=Fuel)) +
+    geom_col(width=.69,orientation='y',position=position_stack(reverse=TRUE)) +
+    geom_text(data=shown,aes(x=co2,y=slot,label=value_label(co2)),
+              inherit.aes=FALSE,hjust=-.12,size=3.0,colour=ink) +
+    scale_fill_manual(values=animation_cols,drop=FALSE) +
+    scale_y_reverse(breaks=shown$slot,labels=shown$country,
+                    limits=c(nslots+.5,.5),expand=expansion(mult=0)) +
+    scale_x_continuous(limits=c(0,total_max*1.25),
+      labels=label_number(big.mark=','),expand=expansion(mult=0)) +
+    labs(title='Annual emissions by fuel',x='Mt CO2/year',y=NULL,fill=NULL) +
+    guides(fill=guide_legend(nrow=2,byrow=TRUE)) + frame_theme
+
+  right <- ggplot(shown,aes(x=per_person,y=slot)) +
+    geom_col(data=filter(shown,is.finite(per_person)),width=.69,orientation='y',fill=forest) +
+    geom_text(data=filter(shown,is.finite(per_person)),
+              aes(label=value_label(per_person)),hjust=-.12,size=3,colour=ink) +
+    geom_text(data=filter(shown,!is.finite(per_person)),
+              aes(x=0,label='n.d.'),hjust=-.12,size=3,colour=ink) +
+    scale_y_reverse(breaks=shown$slot,labels=NULL,
+                    limits=c(nslots+.5,.5),expand=expansion(mult=0)) +
+    scale_x_continuous(limits=c(0,pc_max*1.28),
+      labels=label_number(big.mark=','),expand=expansion(mult=0)) +
+    labs(title='Emissions per person',x='Tonnes CO2/person/year',y=NULL) +
+    frame_theme + theme(axis.ticks.y=element_blank())
+
+  world_at_year <- world |> filter(year==yr,valid_number(co2)) |> pull(co2)
+  world_label <- if(length(world_at_year)==1) {
+    paste0('World total: ',fmt(world_at_year/1000,3),' Gt/year')
+  } else 'World total unavailable'
+  caption <- paste0('Top ',top_n,' by observed annual total + Italy and Cameroon where available. ',
+    nrow(annual),' entities with annual CO2 data.\n',
+    'Linear axes adapt to each year. Grey = reported total without a reliable fuel breakdown. ',
+    'Missing values are not zeros. Source: OWID.')
+  (left + right + plot_layout(widths=c(1.65,1))) +
+    plot_annotation(title=paste0('National emission trends  |  ',yr),
+      subtitle=world_label,caption=caption,
+      theme=theme(plot.background=element_rect(fill=paper,colour=NA),
+        plot.title=element_text(size=23,face='bold',colour=ink),
+        plot.subtitle=element_text(size=13,colour=ink),
+        plot.caption=element_text(size=9,hjust=0,colour=ink),
+        plot.margin=margin(10,12,10,12)))
+}
+```
+
+```{r national-animation, echo=TRUE, fig.align='center', out.width='100%'}
+# Render an actual GIF, embedded in the final HTML report.
+# Set animation_step: 1 for every observed year.
+if(!requireNamespace('gifski',quietly=TRUE)) {
+  stop("Install the animation package first: install.packages('gifski')")
+}
+dir.create('animations',showWarnings=FALSE,recursive=TRUE)
+frame_dir <- tempfile('carbon-frames-')
+dir.create(frame_dir)
+frame_paths <- file.path(frame_dir,sprintf('frame_%04d.png',seq_along(frame_years)))
+# Keep the dimensions fixed so all frames combine into one video-like image.
+for(i in seq_along(frame_years)) {
+  ggsave(frame_paths[i],plot=make_frame(frame_years[i]),
+         width=16,height=9,units='in',dpi=100,bg=paper)
+}
+gif_path <- 'animations/national-emission-trends.gif'
+# Hold the last observation a little longer before repeating the sequence.
+gif_frames <- c(frame_paths, rep(tail(frame_paths,1), max(1L,round(1.5*frame_rate))))
+gifski::gifski(gif_frames,gif_file=gif_path,width=1600,height=900,
+               delay=1/frame_rate,loop=TRUE,progress=FALSE)
+unlink(frame_dir,recursive=TRUE)
+knitr::include_graphics(gif_path)
+```
+
+The animation makes changes in the national ranking and fossil-fuel composition visible over time. An absent country is not necessarily a zero emitter: it may be outside the displayed ranking or have missing data. Early territorial estimates and changes in historical coverage require caution.
+
+# Drivers of CO2 Growth
+
+**Research question:** Which countries and fuels account for increases in emissions between `r growth_start` and `r last_year`?
+
+```{r national-growth-data}
+base <- countries |> filter(year==growth_start,valid_number(co2)) |>
+  select(iso_code,initial=co2)
+end <- current |> select(iso_code,country,co2,co2_per_capita)
+matched <- inner_join(end,base,by='iso_code') |> mutate(change=co2-initial)
+positive <- matched |> filter(change>0) |> arrange(desc(change),country)
+stopifnot(nrow(positive)>0)
+country_gross <- sum(positive$change)
+```
+
+## Which fuels account for national growth?
+
+For the countries with the largest net increases since 1850, identify the largest positive change in reported coal, oil or gas. Use a common complete fuel period ending in the latest year whenever possible; otherwise use each country's longest complete endpoint interval. The table shows both periods explicitly. This prevents a missing nineteenth-century fuel observation from discarding a country with usable later records.
+
+```{r national-growth-drivers}
+growth_leaders <- positive |> slice_head(n=top_n)
+# Require all three fuels and total CO2 at both endpoints. Keep true zeros.
+complete_fuel <- countries |>
+  filter(iso_code %in% growth_leaders$iso_code,between(year,growth_start,last_year),
+         if_all(c(co2,coal_co2,oil_co2,gas_co2),valid_number)) |>
+  arrange(iso_code,year)
+common_years <- complete_fuel |> count(year,name='entities') |>
+  filter(entities==nrow(growth_leaders)) |> pull(year)
+common_window <- length(common_years)>=2 && last_year %in% common_years
+# If a common complete window cannot be found, use each country's longest
+# observed complete window. The displayed start and end years make this explicit.
+paired <- complete_fuel |>
+  filter(!common_window | year %in% c(min(c(common_years,last_year)),last_year)) |>
+  group_by(iso_code) |> filter(n_distinct(year)>=2) |>
+  summarise(fuel_from=first(year),fuel_to=last(year),
+            Coal=last(coal_co2)-first(coal_co2),
+            Oil=last(oil_co2)-first(oil_co2),
+            Gas=last(gas_co2)-first(gas_co2),
+            fuel_period_net=last(co2)-first(co2),.groups='drop') |>
+  mutate(main_fuel=pmap_chr(list(Coal,Oil,Gas),function(coal,oil,gas){
+    v <- c(Coal=coal,Oil=oil,Gas=gas)
+    if(max(v)<=0) 'No increase' else paste(names(v)[v==max(v)],collapse=' / ')
+  }),fuel_increase=pmax(Coal,Oil,Gas,0))
+national_drivers <- growth_leaders |> left_join(paired,by='iso_code')
+national_drivers |> transmute(Country=country,
+  `Net increase (Gt/year)`=fmt(change/1000),
+  `Positive growth share`=pct(change/country_gross),
+  `Fuel comparison period`=if_else(!is.na(fuel_from),paste0(fuel_from,'–',fuel_to),'Insufficient records'),
+  `Main increasing fuel`=coalesce(main_fuel,'Not established'),
+  `Fuel increase (Gt/year)`=if_else(is.finite(fuel_increase),fmt(fuel_increase/1000),'Not established'),
+  `Net change in fuel period (Gt/year)`=if_else(is.finite(fuel_period_net),fmt(fuel_period_net/1000),'Not established')) |>
+  kable(caption=paste0('Top ',top_n,' net increases, ',growth_start,'–',last_year,
+                        '; fuel comparisons have separately identified endpoints.'))
+```
+
+The growth share is the fraction of all positive endpoint changes among matched countries. The total net increase is always measured from the configured start (1850 by default). Fuel changes refer only to the displayed fuel period, so they cannot explain the entire 1850-to-latest increase if the period begins later. A country without two complete fuel observations remains in the total-growth ranking, but its leading fuel cannot be established honestly. No missing value is imputed as zero. The three fuel components need not sum to total emissions; other sources also matter.
+
+# Inequality of Carbon Emissions
+
+**Research question:** How unequal are average national emissions per person across the covered population?
+
+For each year we retain countries with non-negative emissions and positive population. Let $p_i=P_i/\sum P_i$ and $s_i=E_i/\sum E_i$. The Lorenz curve ranks countries by emissions per person and accumulates their population and emissions shares. Gini is one minus twice the area under this curve. Both measures assume each inhabitant has the national average, so they capture between-country rather than within-country inequality.
+
+```{r inequality, fig.width=14, fig.height=7}
+cohort <- current |> filter(is.finite(population),population>0)
+stopifnot(nrow(cohort)>1,sum(cohort$co2)>0)
+bench <- cohort |> mutate(p=population/sum(population),s=co2/sum(co2),
+                          per_person=co2*1e6/population,ratio=s/p,gap=s-p)
+lorenz_data <- function(x) {
+  z <- x |> arrange(per_person,country) |> transmute(pop=cumsum(p),em=cumsum(s))
+  z$pop[nrow(z)] <- 1; z$em[nrow(z)] <- 1
+  bind_rows(tibble(pop=0,em=0),z)
+}
+gini_value <- function(l) 1-sum(diff(l$pop)*(head(l$em,-1)+tail(l$em,-1)))
+l <- lorenz_data(bench); gini <- gini_value(l)
+bottom50 <- approx(l$pop,l$em,xout=.5)$y
+top10 <- 1-approx(l$pop,l$em,xout=.9)$y
+tv <- sum(abs(bench$gap))/2
+stopifnot(abs(sum(bench$gap))<1e-8,gini>=-1e-8,gini<=1+1e-8,tv>=0,tv<=1+1e-8)
+p_l <- ggplot(l,aes(pop,em)) + geom_ribbon(aes(ymin=em,ymax=pop),fill=gold,alpha=.25) +
+  geom_abline(slope=1,intercept=0,linetype='dashed',colour=ink) + geom_line(colour=ember,linewidth=1.1) +
+  geom_point(data=tibble(pop=c(.5,.9),em=c(bottom50,1-top10)),colour=forest,size=3) +
+  coord_equal(xlim=c(0,1),ylim=c(0,1)) + scale_x_continuous(labels=label_percent()) + scale_y_continuous(labels=label_percent()) +
+  labs(title='Lorenz curve',subtitle=paste(last_year,'| Gini =',fmt(gini,3)),x='Cumulative population share',y='Cumulative CO2 share')
+major <- bench |> slice_max(co2,n=top_n,with_ties=FALSE) |> mutate(country=fct_reorder(country,co2))
+p_gap <- ggplot(major,aes(y=country)) + geom_segment(aes(x=p,xend=s,yend=country),colour='#A79C8B',linewidth=1) +
+  geom_point(aes(x=p,colour='Population'),size=3) + geom_point(aes(x=s,colour='Emissions'),size=3) +
+  scale_colour_manual(values=c(Population=forest,Emissions=ember)) + scale_x_continuous(labels=label_percent()) +
+  labs(title='Population versus emission shares',subtitle=paste('Top',top_n,'emitters with population data'),x='Share of covered total',y=NULL,colour=NULL)
+p_l + p_gap + plot_layout(widths=c(1,1.2))
+```
+
+In **`r last_year`**, Gini is **`r fmt(gini,3)`**. The lower-emitting half of the covered population accounts for **`r pct(bottom50)`** of emissions; the highest-emitting tenth accounts for **`r pct(top10)`**. These fractions use linear interpolation within national population groups. The share comparison shows countries above or below the equal-per-capita benchmark: $s_i/p_i>1$ means emissions per person exceed the covered population average.
+
+# Evolution of Global Carbon Disparity
+
+**Research question:** Has the distribution of national emissions become more proportional to population over time?
+
+The **Total Variation Distance (TV)** measures how far national emission shares depart from national population shares. For a given year $t$, use the same set $C_t$ of countries with valid emissions and positive population. Let $E_{i,t}$ be annual CO2 emissions of country $i$ and $P_{i,t}$ its population. The covered totals are
+
+$$E_t=\sum_{j\in C_t}E_{j,t},\qquad P_t=\sum_{j\in C_t}P_{j,t}.$$
+
+The two distributions are defined as
+
+$$s_{i,t}=\frac{E_{i,t}}{E_t}\quad\text{(emission share)},$$
+
+$$p_{i,t}=\frac{P_{i,t}}{P_t}\quad\text{(population share)}.$$
+
+Both sum to one. The difference $s_{i,t}-p_{i,t}$ is positive when a country emits more than its population-proportional share and negative when it emits less. The distance is
+
+$$TV_t=\frac{1}{2}\sum_{i\in C_t}|s_{i,t}-p_{i,t}|=\frac{1}{2}\sum_{i\in C_t}\left|\frac{E_{i,t}}{E_t}-\frac{P_{i,t}}{P_t}\right|.$$
+
+**Why the factor 1/2?** Since $\sum_i(s_{i,t}-p_{i,t})=0$, positive gaps equal the absolute sum of negative gaps. Summing absolute differences counts the same hypothetical reassignment twice; the factor $1/2$ corrects this.
+
+| Country | Population share $p_i$ | Emission share $s_i$ | Gap $s_i-p_i$ | Absolute gap |
+|:--|--:|--:|--:|--:|
+| A | 20% | 35% | +15 pp | 15 pp |
+| B | 30% | 40% | +10 pp | 10 pp |
+| C | 50% | 25% | -25 pp | 25 pp |
+| **Total** | **100%** | **100%** | **0 pp** | **50 pp** |
+
+*Illustrative example, not OWID data.* Thus $TV=(0.15+0.10+0.25)/2=0.25$, or **25%**. One quarter of the total emission share would have to be reassigned in a hypothetical accounting scenario to match population shares, with total emissions unchanged.
+
+
+
+```{r history, fig.width=12, fig.height=6}
+history <- countries |> filter(year<=last_year,valid_number(co2),is.finite(population),population>0) |>
+  group_by(year) |> filter(sum(co2)>0,n()>1) |>
+  mutate(p=population/sum(population),s=co2/sum(co2),per_person=co2*1e6/population) |>
+  group_modify(~tibble(TV=sum(abs(.x$s-.x$p))/2,Gini=gini_value(lorenz_data(.x)),
+                      entities=nrow(.x),P=sum(.x$population),E=sum(.x$co2))) |> ungroup() |>
+  left_join(world |> select(year,world_P=population,world_E=co2),by='year') |>
+  mutate(pop_coverage=if_else(world_P>0,P/world_P,NA_real_),em_coverage=if_else(world_E>0,E/world_E,NA_real_)) |>
+  arrange(year) |> mutate(run=cumsum(c(TRUE,diff(year)!=1)))
+stopifnot(nrow(history)>0,all(history$TV>=0 & history$TV<=1+1e-8))
+history |> pivot_longer(c(TV,Gini),names_to='Indicator',values_to='Value') |>
+  ggplot(aes(year,Value,colour=Indicator,group=interaction(Indicator,run))) +
+  geom_line(linewidth=1) + scale_colour_manual(values=c(TV=ember,Gini=forest)) +
+  scale_y_continuous(limits=c(0,1),labels=label_number(accuracy=.1)) +
+  labs(title='Evolution of carbon inequality and disparity',subtitle='All available years; changing data coverage',x=NULL,y='Index (0–1)',colour=NULL)
+```
+
+Latest TV is **`r pct(last(history$TV))`**, compared with Gini **`r fmt(last(history$Gini),3)`**. Latest coverage is **`r pct(last(history$pop_coverage))`** of published world population and **`r pct(last(history$em_coverage))`** of world emissions (when denominators are available). Early-year estimates may cover much smaller populations; changes in country coverage and historical boundaries limit comparability. Lower TV or Gini does not imply lower global emissions.
+
+# Modeling National Emission Trends
+
+**Research question:** Which countries exhibit increasing or decreasing recent CO2 trends?
+
+A descriptive log-linear model fits $\log(E_{it})=a_i+b_i(t-t_0)+\epsilon_{it}$ to each country's annual emissions. The fitted annual growth rate is $100[\exp(b_i)-1]$. Unlike a two-endpoint growth factor, it uses every available observation in the modeling interval. We require positive, complete annual observations over the same period; zero or missing values are not imputed. The model describes a trend and does not establish a causal relationship or predict future emissions.
+
+```{r model, fig.width=12, fig.height=7}
+model_start <- as.integer(params$model_start)
+stopifnot(model_start<last_year,last_year-model_start>=9)
+model_data <- countries |> filter(between(year,model_start,last_year),is.finite(co2),co2>0) |>
+  group_by(iso_code,country) |> filter(n_distinct(year)==last_year-model_start+1) |> ungroup()
+models <- if(nrow(model_data)>0) {
+  model_data |> group_by(iso_code,country) |> group_modify(~{
+  fit <- lm(log(co2) ~ I(year-model_start),data=.x)
+  tibble(rate=expm1(unname(coef(fit)[2])),r2=summary(fit)$r.squared)
+}) |> ungroup() |> filter(is.finite(rate))
+} else tibble(iso_code=character(),country=character(),rate=numeric(),r2=numeric())
+shown <- top_emitters |> select(iso_code,country,co2) |> left_join(models,by=c('iso_code','country')) |>
+  mutate(country=fct_reorder(country,co2))
+if(nrow(models)>0 && any(is.finite(shown$rate))) {
+  ggplot(shown,aes(rate,country,fill=rate>=0)) + geom_col(width=.7,na.rm=TRUE) +
+    geom_vline(xintercept=0,colour=ink,linewidth=.5) +
+    geom_text(data=filter(shown,!is.finite(rate)),aes(x=0,y=country,label='n.d.'),inherit.aes=FALSE,hjust=-.1,size=3) +
+    scale_fill_manual(values=c('TRUE'=ember,'FALSE'=forest),guide='none') +
+    scale_x_continuous(labels=label_percent(accuracy=.1)) +
+    labs(title='Fitted annual CO2 growth rates',subtitle=paste(model_start,'–',last_year,'| Latest top',top_n,'emitters'),x='Estimated annual change',y=NULL)
+} else cat('No complete positive emission histories for the selected modeling period.')
+```
+
+```{r model-reading, echo=FALSE, results='asis'}
+if(nrow(models)) {
+  hi <- models |> slice_max(rate,n=1,with_ties=FALSE)
+  lo <- models |> slice_min(rate,n=1,with_ties=FALSE)
+  cat(sprintf('Among **%d** eligible countries, **%s** has the highest fitted rate (**%s/year**) and **%s** the lowest (**%s/year**). ',nrow(models),hi$country,pct(hi$rate),lo$country,pct(lo$rate)))
+  cat('Small initial emissions may produce high relative rates without large absolute increases. The model is descriptive; serial dependence and structural breaks limit interpretation of conventional regression inference.')
+}
+```
